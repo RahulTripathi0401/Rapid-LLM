@@ -1,6 +1,7 @@
 """Probe RAPID-LLM's pricing of the decode attention GEMMs as the query rows grow.
 
-Shows the tiler cliff at 128 query rows (presentation slide 11, report §6):
+Shows the jump at 128 query rows, where RAPID-LLM switches from its native tile model to the extended
+backend (extended_timing.py), and the native price for comparison (presentation slide 11, report §6):
     python course_p3/tiler_probe.py      -> course_p3/results/tiler_probe.csv
 """
 
@@ -42,9 +43,14 @@ def main():
                                                 gemm_type=GemmType.ATTENTION_SCORE, decode=True)
             output = tc.parallelism_gemm_forward((BATCH * KV_HEADS, m, CONTEXT, HEAD_DIM), "probe_output",
                                                  gemm_type=GemmType.ATTENTION_OUTPUT, decode=True)
+            backend, tc._extended_gemm_backend = tc._extended_gemm_backend, None
+            native = tc.parallelism_gemm_forward((BATCH * KV_HEADS, m, CONTEXT, HEAD_DIM), "probe_native",
+                                                 gemm_type=GemmType.ATTENTION_OUTPUT, decode=True)
+            tc._extended_gemm_backend = backend
             flops = score[3] + output[3]
             rows.append({"query_rows": m, "attention_score_ms": round(score[0] * 1e3, 3),
                          "attention_output_ms": round(output[0] * 1e3, 3),
+                         "attention_output_native_ms": round(native[0] * 1e3, 3),
                          "ideal_compute_ms": round(flops / PEAK_FLOPS * 1e3, 3)})
     with open(out_path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))

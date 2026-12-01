@@ -49,11 +49,11 @@ def main():
     cross = load("crossover.csv")
     cross = cross[cross.fits.astype(str) == "True"]
 
-    # slide 3
+    # slide 5
     a = cross[(cross.hw == A100) & (cross.S == 512) & (cross.B == 1)]
     ar_call = a[a.schedule == "AR"].ms_per_call.iloc[0]
     d_call = a[(a.b == 8) & (a.R == 4)].ms_per_call.iloc[0]
-    out += ["## Slide 3: a decode call is limited by memory",
+    out += ["## Slide 5: a decode call is limited by memory",
             "Source: `results/crossover.csv` (A100, prompt 512, batch 1).",
             f"- AR call (1 position): **{ar_call:.2f} ms**",
             f"- Diffusion call (8 positions, b = 8): **{d_call:.2f} ms** (+{(d_call / ar_call - 1) * 100:.2f}%)",
@@ -103,7 +103,7 @@ def main():
                      "first batch where AR wins": int(lose.B.iloc[0]) if len(lose) else f"none ≤ {int(g.B.max())}"})
     out += ["## Slide 9: A100 vs H100 (figure `figures/slides/crossover.png`)",
             "Source: `results/crossover.csv`, prompt 512, output 128. "
-            "b = 32 is affected by the tiler cliff (slide 11).", "",
+            "b = 32 is affected by the cost-model switch at 128 rows (report section 6).", "",
             md_table(pd.DataFrame(rows)), ""]
     v = x[(x.S == 512) & (x.B == 64)].pivot_table(index="cfg", columns="hw", values="speedup").round(2).reset_index()
     v.columns = ["setting"] + ["A100" if c == A100 else "H100" for c in v.columns[1:]]
@@ -114,9 +114,14 @@ def main():
 
     # slide 11
     t = load("tiler_probe.csv")
+    cm = load("cost_model_check.csv")
     hs = load("head_sensitivity_summary.csv")
-    out += ["## Slide 11: limits",
-            "Tiler cliff, source `results/tiler_probe.csv` (batch 64 × 8 KV heads, context 8192):", "",
+    out += ["## Slide 11: the trends hold when calls are priced differently",
+            "Native cost model for every matrix vs default, source `results/cost_model_check.csv` "
+            "(decode speedup vs AR, prompt 512):", "",
+            md_table(cm), "",
+            "Cost-model switch at 128 rows (Q&A, report section 6), source `results/tiler_probe.csv` "
+            "(batch 64 × 8 KV heads, context 8192):", "",
             md_table(t), "",
             "Output-head sensitivity, source `results/head_sensitivity_summary.csv` (decode speedup vs AR):", "",
             md_table(hs), ""]

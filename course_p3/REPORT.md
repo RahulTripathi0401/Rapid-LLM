@@ -127,7 +127,7 @@ Decode speedup over AR at the largest batch that fits (`results/sweep_speedup_at
 | 32, 4 † | 0.59 | 0.81 | 0.93 |
 | 32, 8 † | 0.29 | 0.41 | 0.46 |
 
-† affected by a RAPID-LLM tiling artifact, see §6.
+† affected by RAPID-LLM's cost-model switch at 128 rows, see §6.
 
 1. **At B = 1 the speedup is b / R**, the tokens finished per call (2.0 for b8R4, 3.9 for b8R2, 7.9
    for b16R2). Decode is memory-bound, so FLOPs are free and only the number of calls matters.
@@ -135,9 +135,11 @@ Decode speedup over AR at the largest batch that fits (`results/sweep_speedup_at
    token of diffusion is then ≈ R position-passes vs 1, so at large batch speedup → b / R ÷ (call
    cost ratio) falls below 1 when R is large relative to b. At S = 2K, b8R4 loses from B = 64 (0.97×) and b16R8
    from B = 32 (0.82×).
-3. **Long prompts keep diffusion ahead.** At 8K and 32K, each call spends most of its time reading the
-   KV cache (128 KiB per token of context for Llama-8B), which diffusion reads once per b tokens — and memory caps
-   the batch (21 and 5), so calls never become compute-bound. b16R4 is 1.07× at 2K but 2.62× at 32K.
+3. **Long prompts keep diffusion ahead in almost every setting.** Leaving out the b = 32 rows (†), 29 of the 30
+   runs at 8K and 32K beat AR; the exception is b16R8 at 8K, B = 21 (0.97×). The main reason is that memory caps the batch (21 and 5), which limits how compute-bound the calls get:
+   b16R4 at the largest batch is 1.07× at 2K but 2.62× at 32K. At the same batch a longer prompt shrinks the gain
+   slightly (b8R4 at batch 8: 1.88× at 2K, 1.74× at 8K). The keys and values are read once per call, but the softmax over
+   the attention scores grows with q × context.
 4. **Memory limits batch, not diffusion.** The batch that fits is the same for AR and diffusion (the
    KV cache stores the same tokens), so diffusion does not let you serve more users; it makes each
    user faster when the GPU is not compute-saturated.
@@ -159,8 +161,9 @@ First batch where AR is faster (S = 512; `results/crossover_summary.csv`):
 | 8, 2 | never (≤ 256) | never |
 | 32, 8 † | B = 24 | B = 24 |
 
-- The H100 has ~2× the FLOPs per byte of bandwidth of the A100 (295 vs 157 FLOP/B), so a call stays
-  memory-bound for more positions and **the crossover moves to ~3× larger batch**. Hardware with more
+- The H100 has ~2× the FLOPs per byte of bandwidth of the A100 (295 vs 157 FLOP/B), so extra
+  positions cost less and **the crossover moves to a larger batch (64 → 192 at b = 8, R = 4 in the batches
+  tested)**. Hardware with more
   compute per byte favours diffusion decoding.
 - At S = 8K no b ≤ 16 setting loses at any batch that fits (B ≤ 16) on either GPU.
 - `call_time_vs_batch.png` shows the mechanism directly: AR call time rises only 12% from B = 1 to 16
@@ -195,20 +198,35 @@ tokens-per-call as in (b), and the direction of the hardware effect (H100 > A100
 trend check, not a fit: the paper's figure values, prompt lengths and average tokens per call are not
 given in its text, and its kernels differ from RAPID-LLM's.
 
-**RAPID-LLM tiling artifact at ≥ 128 query rows.** Decode attention is priced as non-flash GEMMs with
-`q · shared_heads` rows (4 query heads per KV head for Llama-8B). Probing the attention-output GEMM
-(batch 512 = 64 sequences × 8 KV heads, K = 8192 context, N = 128) shows a cliff in the GEMM tiler:
+**RAPID-LLM switches cost models at 128 rows.** `extended_timing.py` prices a GEMM with the extended
+backend only when min(M, N) ≥ 128; below that RAPID-LLM uses its native tile model. Decode attention
+has `q · shared_heads` rows (4 query heads per KV head for Llama-8B). Probing the attention-output
+GEMM (batch 512 = 64 sequences × 8 KV heads, K = 8192 context, N = 128) shows the jump:
 
 | query rows M | 64 | 96 | 120 | **128** | 192 | 256 |
 |---|---|---|---|---|---|---|
-| attention output (ms) | 0.82 | 0.94 | 1.04 | **15.0** | 15.0 | 15.0 |
+| attention output, default (ms) | 0.82 | 0.94 | 1.04 | **15.0** | 15.0 | 15.0 |
+| attention output, native model (ms) | 0.82 | 0.94 | 1.04 | 1.07 | 1.32 | 1.57 |
 | ideal compute (ms) | 0.44 | 0.66 | 0.83 | 0.88 | 1.32 | 1.76 |
 
-The work grows by 7% from M = 120 to 128 but the priced time grows 14×; the single-GEMM search
-(`get_gemm_time`) picks a tile of the same bytes but 3.5× the time, and batching amplifies it. b = 32
-on Llama-8B hits exactly M = 128, so **all b = 32 results are pessimistic** and are marked †. The
-required evaluation (b = 8, M = 32) and all b ≤ 16 results are below the cliff. Real decoders would
-use a FlashAttention/FlashDecoding-style kernel here; fixing the tiler is outside this project.
+b = 32 on Llama-8B hits exactly M = 128, so **b = 32 results are left out of the conclusions** and are
+marked †. We do not know which model is closer to a real GPU for this GEMM.
+
+The FFN and projection matrices switch too, at B·q ≥ 128 (batch 16 for b = 8), so the main results
+also depend on it. `cost_model_check.py` repeats the prompt-512 runs with the native model everywhere:
+
+| decode speedup vs AR | B = 1 | B = 12 | B = 16 | B = 64 | B = 96 | B = 192 | B = 256 |
+|---|---|---|---|---|---|---|---|
+| A100 b8R4, default | 1.99 | 1.91 | 1.66 | 0.88 | 0.75 | 0.63 | 0.64 |
+| A100 b8R4, native | 1.99 | 1.91 | 1.88 | 0.98 | 0.80 | 0.64 | 0.62 |
+| A100 b16R4, default | 3.96 | 2.91 | 2.30 | 1.08 | 0.86 | 0.72 | 0.72 |
+| A100 b16R4, native | 3.96 | 3.24 | 2.73 | 1.15 | 0.92 | 0.72 | 0.69 |
+| H100 b8R4, default | 1.99 | 1.93 | 1.76 | 1.18 | 1.00 | 0.86 | 0.86 |
+| H100 b8R4, native | 1.99 | 1.93 | 1.91 | 1.49 | 1.29 | 1.04 | 0.96 |
+
+The trends hold in both, and AR first wins on the A100 at the same tested batch (64 for b8R4, 96 for
+b16R4). The exact numbers move: on the H100 the b8R4 crossover goes from batch 192 to 256, and part
+of the drop after batch 12 comes from the switch.
 
 **Decode output head priced for q rows, not B·q.** In decode, the output-head matmul is priced from
 a 4-D shape `(B, q, H, V)`, and `single_gpu_gemm_forward` ignores the batch dimension of a
@@ -243,9 +261,10 @@ changes by more than one grid step. At 8K prompts the effect is ≤ 1.1%.
    position-passes instead of 1, but a call of b positions costs about as much as one token while the
    GPU is memory-bound.
 2. On one A100 with Llama-3.1-8B it is **~b/R faster at batch 1** and stays ahead until the batch
-   makes calls compute-bound — **B ≈ 64 for b = 8, R = 4 at a 512-token prompt** (B ≈ 192 on H100).
-3. Long prompts, small batches, compute-rich GPUs and small R/b favour diffusion; large batches with
-   short prompts favour AR.
+   makes calls compute-bound — **B ≈ 64 for b = 8, R = 4 at a 512-token prompt** (B ≈ 192 to 256 on H100,
+   depending on the cost model, §6).
+3. Small batches, compute-rich GPUs and small R/b favour diffusion, and long prompts keep the batch
+   small; large batches with short prompts favour AR.
 4. It costs no extra KV memory but slightly more activation memory and a worse time to first token.
 
 ## Reproduce

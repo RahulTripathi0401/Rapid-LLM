@@ -5,7 +5,7 @@ After the setup in README.md:
     python reproduce.py            # everything, about 50 min on 8 cores
     python reproduce.py --quick    # about 5 min: skips the two long sweeps and replots from the saved CSVs
 
-Steps: unit tests, the feature-off regression check, every evaluation run, the tiler probe,
+Steps: unit tests, the feature-off regression check, every evaluation run, the cost-model checks,
 the report and slide figures, and course_p3/results/presentation_numbers.md, which lists every
 number on every slide with the file it comes from. Outputs are listed at the end.
 """
@@ -41,10 +41,11 @@ def main():
     if not args.quick:
         step("Case study 1: prompt length x batch x (b, R) (slide 8)",
              [os.path.join(P3, "evaluate.py"), "sweep"])
-        step("Case study 2: A100 vs H100 crossover (slides 3, 7, 9, 10)",
+        step("Case study 2: A100 vs H100 crossover (slides 5, 7, 9, 10)",
              [os.path.join(P3, "evaluate.py"), "crossover"])
     step("Output-head sensitivity (slide 11)", [os.path.join(P3, "evaluate.py"), "head"])
-    step("Tiler cliff probe (slide 11)", [os.path.join(P3, "tiler_probe.py")])
+    step("Cost-model check (slide 11)", [os.path.join(P3, "cost_model_check.py")])
+    step("Cost-model switch at 128 rows (report section 6)", [os.path.join(P3, "tiler_probe.py")])
     step("Report figures", [os.path.join(P3, "plots.py")])
     step("Presentation figures", [os.path.join(P3, "slide_figs.py")])
     step("Every number on every slide", [os.path.join(P3, "summarize.py")])

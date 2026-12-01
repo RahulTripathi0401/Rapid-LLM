@@ -69,16 +69,21 @@ def _grab(pattern: str, text: str) -> Optional[float]:
     return float(m.group(1)) if m else None
 
 
-def run_config(cfg: dict, hw: str = HW_A100, *, workdir: Optional[str] = None) -> RunResult:
-    """Run one config. Without ``workdir`` it runs in a temporary folder that is removed after."""
+def run_config(cfg: dict, hw: str = HW_A100, *, workdir: Optional[str] = None,
+               script: Optional[str] = None) -> RunResult:
+    """Run one config. Without ``workdir`` it runs in a temporary folder that is removed after.
+
+    ``script`` replaces run_perf.py (cost_model_check.py uses run_native.py).
+    """
     if workdir is None:
         with tempfile.TemporaryDirectory(prefix="rapid_p3_") as tmp:
-            return run_config(cfg, hw, workdir=tmp)
+            return run_config(cfg, hw, workdir=tmp, script=script)
     model_path = os.path.join(workdir, "model.yaml")
     with open(model_path, "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
     proc = subprocess.run(
-        [sys.executable, os.path.join(REPO, "run_perf.py"), "--hardware_config", hw, "--model_config", model_path],
+        [sys.executable, script or os.path.join(REPO, "run_perf.py"), "--hardware_config", hw,
+         "--model_config", model_path],
         cwd=workdir,
         capture_output=True,
         text=True,

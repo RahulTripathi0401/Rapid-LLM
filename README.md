@@ -26,8 +26,10 @@ Output 256 gives the same ratios (1.97×, 1.54×, 0.92×). With one extra K/V-sa
 - While a decode call is memory-bound, `b` positions cost about the same as one token (12.16 vs
   12.11 ms at batch 1), so diffusion is about **b / R** times faster.
 - When batch × b positions make a call compute-bound, the R× extra FLOPs win: for b = 8, R = 4 at
-  a 512-token prompt AR catches up at **batch 64 on the A100** and **batch 192 on the H100**.
-- Long prompts keep diffusion ahead (the KV cache read dominates and memory caps the batch):
+  a 512-token prompt AR catches up at **batch 64 on the A100** and **batch 192 on the H100** (256
+  with the native cost model everywhere).
+- Long prompts keep diffusion ahead in almost every setting, mainly because they cap the batch (at
+  the same batch the gain shrinks slightly):
   b = 16, R = 4 at the largest batch that fits is 1.07× at 2K, 1.94× at 8K and 2.62× at 32K.
 - Peak memory and the batch that fits are unchanged; the first tokens arrive later.
 
@@ -54,7 +56,7 @@ python reproduce.py --quick    # about 5 min: skips the two long sweeps, replots
 ```
 
 `reproduce.py` runs, in order: the unit tests, the feature-off regression check, every evaluation,
-the tiler probe, the report and presentation figures, and `course_p3/results/presentation_numbers.md`,
+the cost-model checks, the report and presentation figures, and `course_p3/results/presentation_numbers.md`,
 which lists every number on every slide next to the file it comes from. It stops at the first
 failure. `P3_WORKERS=4 python reproduce.py` runs fewer simulations in parallel on a smaller machine.
 
@@ -62,17 +64,17 @@ Which output backs which slide (the deck has 12 slides):
 
 | Slide | What it shows | Produced by | Output |
 |---|---|---|---|
-| 3 | 12.11 ms vs 12.16 ms per call at batch 1 | `evaluate.py crossover` | `results/crossover.csv`; numbers in `results/presentation_numbers.md` |
-| 5 | Feature off matches the original; tests pass | `regress.py check`, `pytest -q` | console output; baseline in `course_p3/baseline.json` |
+| 4 | Feature off matches the original; tests pass | `regress.py check`, `pytest -q` | console output; baseline in `course_p3/baseline.json` |
+| 5 | 12.11 ms vs 12.16 ms per call at batch 1 | `evaluate.py crossover` | `results/crossover.csv`; numbers in `results/presentation_numbers.md` |
 | 6 | Required evaluation table (time, calls, peak memory, TTFT, FLOPs) | `evaluate.py required` | `results/required.csv`; table in `presentation_numbers.md` |
 | 7 | Cost of one call vs batch | `evaluate.py crossover`, `slide_figs.py` | `figures/slides/call_time.png` |
 | 8 | Speedup vs batch for 2K / 8K / 32K prompts | `evaluate.py sweep`, `slide_figs.py` | `figures/slides/sweep.png`, `results/sweep.csv` |
 | 9 | A100 vs H100 crossover and table | `evaluate.py crossover`, `slide_figs.py` | `figures/slides/crossover.png`, `results/crossover_summary.csv` |
 | 10 | Batch-64 speedups compared with Fast-dLLM v2 | `evaluate.py crossover` | `results/crossover.csv`; table in `presentation_numbers.md` |
-| 11 | Tiler cliff table; output-head sensitivity | `tiler_probe.py`, `evaluate.py head` | `results/tiler_probe.csv`, `results/head_sensitivity_summary.csv` |
+| 11 | Speedup under other cost models; output-head sensitivity | `cost_model_check.py`, `evaluate.py head` | `results/cost_model_check.csv`, `results/head_sensitivity_summary.csv` |
 
 All paths above are under `course_p3/`. The report's figures go to `course_p3/figures/` and its
-text is `course_p3/REPORT.md`. Slides 1, 2, 4 and 12 have no measured numbers of their own.
+text is `course_p3/REPORT.md`. Slides 1, 2, 3 and 12 have no measured numbers of their own.
 
 Individual steps, if you want to run one:
 
@@ -82,6 +84,7 @@ python course_p3/evaluate.py required      # ~1 min  -> course_p3/results/requir
 python course_p3/evaluate.py sweep         # ~25 min -> course_p3/results/sweep.csv
 python course_p3/evaluate.py crossover     # ~25 min -> course_p3/results/crossover.csv
 python course_p3/evaluate.py head          # ~2 min  -> course_p3/results/head_sensitivity.csv
+python course_p3/cost_model_check.py       # ~4 min  -> course_p3/results/cost_model_check.csv
 python course_p3/tiler_probe.py            # seconds -> course_p3/results/tiler_probe.csv
 python course_p3/plots.py                  # report figures -> course_p3/figures/
 python course_p3/slide_figs.py             # presentation figures -> course_p3/figures/slides/
@@ -120,7 +123,7 @@ project_param:
 | `simulate_inference_graph.py` | `BlockDiffusionSchedule` and `block_diffusion_schedule()` parse and validate `project_param`; `_build_block_diffusion_decode` walks blocks instead of tokens (sampled blocks, trapezoid rule over the block index, `calls_per_block` calls each). |
 | `tests/test_block_diffusion.py` | 14 tests: q = 1 shapes unchanged, q scales rows but not weights or context, call counts, the neutral schedule, input validation. |
 | `reproduce.py` | One-shot reproduction of every result. |
-| `course_p3/` | Regression check, run helpers, evaluation, tiler probe, plots, per-slide numbers, results (CSV), figures and the report. |
+| `course_p3/` | Regression check, run helpers, evaluation, cost-model checks, plots, per-slide numbers, results (CSV), figures and the report. |
 
 ### Checks
 
@@ -140,12 +143,13 @@ project_param:
   `decode_head_all_rows: true` prices all B·q rows. It changes nothing at batch ≤ 8 and adds
   3–6% to diffusion decode time at batch 64–256 (≤ 1% for AR): the batch-64 required speedup goes
   from 0.93× to 0.91×. No conclusion changes (`course_p3/results/head_sensitivity_summary.csv`).
-- **Tiler cliff at 128 query rows.** RAPID-LLM's GEMM tiler prices the decode attention-output GEMM
-  ~14× higher at M ≥ 128 rows than at M = 120 for nearly the same work. Llama-8B (4 query heads per
-  KV head) reaches M = 128 at b = 32, so b = 32 results are pessimistic and left out of the
-  conclusions; b ≤ 16 and the required b = 8 runs are below it.
-- Timing only: text quality and adaptive (confidence-based) refinement are not modeled; R is an
-  input. `decode_len` must be a multiple of b.
+- **Cost-model switch at 128 rows.** RAPID-LLM prices a GEMM with its native tile model when
+  min(M, N) < 128 and with the extended backend (`extended_timing.py`) otherwise. At 128 query rows
+  the decode attention-output GEMM goes from 1.04 ms to 15.0 ms (native model: 1.07 ms), and
+  Llama-8B (4 query heads per KV head) reaches 128 rows at b = 32, so b = 32 results are left out of
+  the conclusions. FFN and projection matrices reach 128 rows at B·b = 128. With the native model
+  everywhere (`cost_model_check.py`), b = 8, R = 4 on the A100 is 1.88× instead of 1.66× at batch 16 and
+  0.98× instead of 0.88× at batch 64; on the H100 AR first wins at batch 256 instead of 192.
 
 ---
 
